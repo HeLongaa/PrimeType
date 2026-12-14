@@ -83,6 +83,12 @@ enum VoiceShortcutFormatter {
         56: "左 ⇧"
     ]
 
+    /// Maps Apple Globe keyCode (0xB3 / 179, emitted by some external keyboards and macOS Modifier Keys remapping)
+    /// onto canonical `kVK_Function` (63).
+    static func canonicalModifierKeyCode(_ code: UInt16) -> UInt16 {
+        code == 179 ? 63 : code
+    }
+
     static let functionKeyCodes: Set<UInt16> = [
         0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F
     ]

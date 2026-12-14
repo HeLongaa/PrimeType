@@ -169,13 +169,17 @@ final class SettingsHelperLauncher {
             settings.lastLaunchedVersion = currentFullVersion
             let axGranted = AXIsProcessTrusted() || CGPreflightPostEventAccess()
             if !previousVersion.isEmpty && !axGranted {
-                let reset = Process()
-                reset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-                reset.arguments = ["reset", "Accessibility", "com.lumocore.inputmethod.PrimeType"]
-                try? reset.run()
-                reset.waitUntilExit()
-                publishRuntimeMetrics()
-                launchHelper(arguments: ["--onboarding-accessibility"])
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let reset = Process()
+                    reset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+                    reset.arguments = ["reset", "Accessibility", "com.lumocore.inputmethod.PrimeType"]
+                    try? reset.run()
+                    reset.waitUntilExit()
+                    DispatchQueue.main.async {
+                        self.publishRuntimeMetrics()
+                        self.launchHelper(arguments: ["--onboarding-accessibility"])
+                    }
+                }
             }
         }
     }
@@ -268,7 +272,7 @@ final class SettingsHelperLauncher {
     private func handleIPC(_ name: String) {
         switch name {
         case PrimeTypeIPC.settingsChanged:
-            InputSettings.shared.reloadFromDiskAndSync()
+            InputSettings.shared.reloadFromDiskAndSync(syncRimeIfNeeded: true)
             GrammarModelManager.shared.refreshInstalledModels()
             LocalNeuralReranker.shared.refreshInstallState()
             VoiceInputManager.shared.syncMicrophonePreference()
@@ -276,14 +280,14 @@ final class SettingsHelperLauncher {
             publishRuntimeMetrics()
 
         case PrimeTypeIPC.redeployRime:
-            InputSettings.shared.reloadFromDiskAndSync()
+            InputSettings.shared.reloadFromDiskAndSync(syncRimeIfNeeded: false)
             GrammarModelManager.shared.refreshInstalledModels()
             InputSettings.shared.redeployCurrentPreset {
                 PrimeTypeIPC.post(PrimeTypeIPC.rimeDeployCompleted)
             }
 
         case PrimeTypeIPC.switchDictionary:
-            InputSettings.shared.reloadFromDiskAndSync()
+            InputSettings.shared.reloadFromDiskAndSync(syncRimeIfNeeded: false)
             let target = InputSettings.shared.selectedDictionary
             InputSettings.shared.switchDictionary(to: target) {
                 PrimeTypeIPC.post(PrimeTypeIPC.rimeDeployCompleted)
@@ -312,7 +316,7 @@ final class SettingsHelperLauncher {
             ClipboardPanelController.shared.show()
 
         case PrimeTypeIPC.syncVoiceMic:
-            InputSettings.shared.reloadFromDiskAndSync()
+            InputSettings.shared.reloadFromDiskAndSync(syncRimeIfNeeded: false)
             VoiceInputManager.shared.syncMicrophonePreference()
 
         case PrimeTypeIPC.unloadLocalReranker:
@@ -345,11 +349,11 @@ final class SettingsHelperLauncher {
             }
 
         case PrimeTypeIPC.importBackupDone:
-            RimeEngine.shared.shutdown()
-            InputSettings.shared.reloadFromDiskAndSync()
-            RimeEngine.shared.start(preset: InputSettings.shared.selectedDictionary, waitForMaintenance: true)
-            PrimeTypeIPC.post(PrimeTypeIPC.rimeDeployCompleted)
-            publishRuntimeMetrics()
+            InputSettings.shared.reloadFromDiskAndSync(syncRimeIfNeeded: false)
+            InputSettings.shared.reloadRimeAfterBackupImport {
+                PrimeTypeIPC.post(PrimeTypeIPC.rimeDeployCompleted)
+                self.publishRuntimeMetrics()
+            }
 
         default:
             break

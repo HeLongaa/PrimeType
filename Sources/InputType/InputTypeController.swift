@@ -927,12 +927,14 @@ final class InputTypeController: IMKInputController {
 
     private static func moveFocusedCaretLeftViaAX() -> Bool {
         let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.12)
         var focusedRef: AnyObject?
         guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
               let focusedObj = focusedRef else {
             return false
         }
         let element = focusedObj as! AXUIElement
+        AXUIElementSetMessagingTimeout(element, 0.12)
 
         var rangeRef: AnyObject?
         guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,

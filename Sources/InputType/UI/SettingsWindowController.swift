@@ -335,7 +335,7 @@ private struct ClearableShortcutBadge: View {
             }
 
             if event.type == .flagsChanged {
-                let code = event.keyCode
+                let code = VoiceShortcutFormatter.canonicalModifierKeyCode(event.keyCode)
                 guard let modLabel = VoiceShortcutFormatter.singleModifierKeyCodes[code] else {
                     return nil
                 }
@@ -1537,7 +1537,7 @@ private struct VoiceSettingsView: View {
                     Toggle(isOn: $settings.shortcutVoiceHold) {
                         SettingRowTitle(
                             "按住说话",
-                            subtitle: "按住可语音输入，松手结束"
+                            subtitle: "按住可语音输入，松手结束（部分第三方外接键盘 Fn 键由硬件接管，建议改为 右 ⌥ / 右 ⌘）"
                         )
                     }
                     .toggleStyle(.checkbox)
@@ -3942,7 +3942,7 @@ private struct TranslateShortcutRecorder: View {
             }
 
             if event.type == .flagsChanged {
-                let code = event.keyCode
+                let code = VoiceShortcutFormatter.canonicalModifierKeyCode(event.keyCode)
                 guard let modLabel = VoiceShortcutFormatter.singleModifierKeyCodes[code] else { return nil }
                 let pressed = TranslateShortcutHelper.isModifierPressed(code: code, flags: event.modifierFlags)
                 let now = Date()

@@ -303,13 +303,13 @@ final class TranslateManager: ObservableObject {
         guard !targets.isEmpty else { return }
 
         let nowMs = Int(event.timestamp * 1000)
+        let code = VoiceShortcutFormatter.canonicalModifierKeyCode(event.keyCode)
         let rawFlags = event.modifierFlags.intersection([.function, .command, .option, .control, .shift]).rawValue
-        if event.keyCode == lastFlagsStamp.code && rawFlags == lastFlagsStamp.rawFlags && abs(nowMs - lastFlagsStamp.timeMs) < 20 {
+        if code == lastFlagsStamp.code && rawFlags == lastFlagsStamp.rawFlags && abs(nowMs - lastFlagsStamp.timeMs) < 20 {
             return
         }
-        lastFlagsStamp = (event.keyCode, rawFlags, nowMs)
+        lastFlagsStamp = (code, rawFlags, nowMs)
 
-        let code = event.keyCode
         guard let matched = targets.first(where: { $0.code == code }) else {
             if downModifierCode != nil {
                 downModifierCancelled = true

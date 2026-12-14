@@ -1025,9 +1025,15 @@ final class InputSettings: ObservableObject {
     // MARK: - Rime Custom Config Sync & Dictionary Switching
 
     private let yamlWriteLock = NSLock()
+    private var pendingSwitchCompletions: [() -> Void] = []
 
     func switchDictionary(to preset: DictionaryPreset, completion: (() -> Void)? = nil) {
-        guard !isSwitchingDictionary else { return }
+        if isSwitchingDictionary {
+            if let completion {
+                pendingSwitchCompletions.append(completion)
+            }
+            return
+        }
         if selectedDictionary == preset && RimeEngine.shared.currentPreset == preset {
             completion?()
             return
@@ -1035,19 +1041,28 @@ final class InputSettings: ObservableObject {
 
         selectedDictionary = preset
         isSwitchingDictionary = true
+        if let completion {
+            pendingSwitchCompletions.append(completion)
+        }
         rimeSyncWorkItem?.cancel()
 
         rimeSyncQueue.async { [weak self] in
             self?.writeRimeCustomYAML(for: preset)
             RimeEngine.shared.switchPreset(preset, waitForMaintenance: true)
             DispatchQueue.main.async {
-                self?.isSwitchingDictionary = false
-                completion?()
+                guard let self else { return }
+                self.isSwitchingDictionary = false
+                let callbacks = self.pendingSwitchCompletions
+                self.pendingSwitchCompletions.removeAll()
+                for cb in callbacks {
+                    cb()
+                }
             }
         }
     }
 
-    func writeRimeCustomYAML(for preset: DictionaryPreset) {
+    @discardableResult
+    func writeRimeCustomYAML(for preset: DictionaryPreset) -> Bool {
         yamlWriteLock.lock()
         defer { yamlWriteLock.unlock() }
 
@@ -1152,7 +1167,12 @@ final class InputSettings: ObservableObject {
         }
 
         let yaml = lines.joined(separator: "\n") + "\n"
+        if let existing = try? String(contentsOf: schemaCustomURL, encoding: .utf8),
+           existing == yaml {
+            return false
+        }
         try? yaml.write(to: schemaCustomURL, atomically: true, encoding: .utf8)
+        return true
     }
 
     func redeployCurrentPreset(completion: (() -> Void)? = nil) {
@@ -1174,11 +1194,26 @@ final class InputSettings: ObservableObject {
         rimeSyncWorkItem?.cancel()
         let preset = selectedDictionary
         let work = DispatchWorkItem { [weak self] in
-            self?.writeRimeCustomYAML(for: preset)
-            RimeEngine.shared.deploy()
+            guard let self else { return }
+            if self.writeRimeCustomYAML(for: preset) {
+                RimeEngine.shared.deploy()
+            }
         }
         rimeSyncWorkItem = work
         rimeSyncQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    func reloadRimeAfterBackupImport(completion: @escaping () -> Void) {
+        let preset = selectedDictionary
+        rimeSyncWorkItem?.cancel()
+        rimeSyncQueue.async { [weak self] in
+            RimeEngine.shared.shutdown()
+            _ = self?.writeRimeCustomYAML(for: preset)
+            RimeEngine.shared.start(preset: preset, waitForMaintenance: true)
+            DispatchQueue.main.async {
+                completion()
+            }
+        }
     }
 
     // MARK: - Advanced Maintenance, Backup & Diagnostics
@@ -1200,13 +1235,36 @@ final class InputSettings: ObservableObject {
         scheduleRimeSync()
     }
 
-    func reloadFromDiskAndSync() {
+    func reloadFromDiskAndSync(syncRimeIfNeeded: Bool = true) {
+        let prevPreset = selectedDictionary
+        let prevSmartSpelling = smartSpelling
+        let prevFuzzyEnabled = fuzzyPinyinEnabled
+        let prevFuzzyRules = fuzzyRules
+        let prevGrammarEnabled = grammarModelEnabled
+        let prevGrammarModel = selectedGrammarModel
+        let prevTypoCorrection = typoCorrectionEnabled
+
         let loaded = Self.loadFromDisk(url: settingsURL)
         applyPersistedSettings(loaded)
         ClipboardManager.shared.syncWithSettings()
         VoiceInputManager.shared.syncMicrophonePreference()
-        writeRimeCustomYAML(for: selectedDictionary)
-        RimeEngine.shared.switchPreset(selectedDictionary, waitForMaintenance: false)
+
+        guard syncRimeIfNeeded else { return }
+        let presetChanged = (selectedDictionary != prevPreset)
+            || (RimeEngine.shared.currentPreset != selectedDictionary)
+        if presetChanged {
+            switchDictionary(to: selectedDictionary)
+            return
+        }
+        let rimeConfigChanged = (smartSpelling != prevSmartSpelling)
+            || (fuzzyPinyinEnabled != prevFuzzyEnabled)
+            || (fuzzyRules != prevFuzzyRules)
+            || (grammarModelEnabled != prevGrammarEnabled)
+            || (selectedGrammarModel != prevGrammarModel)
+            || (typoCorrectionEnabled != prevTypoCorrection)
+        if rimeConfigChanged {
+            scheduleRimeSync()
+        }
     }
 
     private func applyPersistedSettings(_ loaded: PersistedSettings) {

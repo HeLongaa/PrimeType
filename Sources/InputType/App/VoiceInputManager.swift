@@ -1871,11 +1871,12 @@ final class VoiceInputManager: ObservableObject {
         guard !Self.isRecordingShortcut else { return }
 
         let nowMs = Int(event.timestamp * 1000)
+        let code = VoiceShortcutFormatter.canonicalModifierKeyCode(event.keyCode)
         let rawFlags = event.modifierFlags.intersection([.function, .command, .option, .control, .shift]).rawValue
-        if event.keyCode == lastFlagsStamp.code && rawFlags == lastFlagsStamp.rawFlags && abs(nowMs - lastFlagsStamp.timeMs) < 20 {
+        if code == lastFlagsStamp.code && rawFlags == lastFlagsStamp.rawFlags && abs(nowMs - lastFlagsStamp.timeMs) < 20 {
             return
         }
-        lastFlagsStamp = (event.keyCode, rawFlags, nowMs)
+        lastFlagsStamp = (code, rawFlags, nowMs)
 
         let settings = InputSettings.shared
         let holdCode: UInt16? = settings.shortcutVoiceHold
@@ -1887,8 +1888,6 @@ final class VoiceInputManager: ObservableObject {
             : nil
 
         guard holdCode != nil || tapModifierCode != nil else { return }
-
-        let code = event.keyCode
 
         // If another modifier was pressed while waiting, cancel pending hold/tap
         if let downCode = holdKeyDownCode, code != downCode {

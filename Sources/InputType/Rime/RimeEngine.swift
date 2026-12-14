@@ -22,18 +22,32 @@ final class RimeEngine {
     static let sharedUserDictName = "prime_shared"
 
     private let lock = NSLock()
+    private let lifecycleLock = NSLock()
     private var api: UnsafeMutablePointer<RimeApi>?
     private var isStarted = false
+    private var isMaintaining = false
     private var didSetupRime = false
     private var sharedSessionId: RimeSessionId = 0
 
     private let baseUserDir: String
     let logDir: String
 
-    private(set) var currentPreset: DictionaryPreset = .rimeIce
+    private var _currentPreset: DictionaryPreset = .rimeIce
     private(set) var sharedDataDir: String
     private(set) var userDataDir: String
-    private(set) var generation: UInt64 = 0
+    private var _generation: UInt64 = 0
+
+    var currentPreset: DictionaryPreset {
+        lock.lock()
+        defer { lock.unlock() }
+        return _currentPreset
+    }
+
+    var generation: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _generation
+    }
 
     private init() {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -116,7 +130,32 @@ final class RimeEngine {
         try? fm.createSymbolicLink(atPath: linkPath, withDestinationPath: sharedPath)
     }
 
-    private func initializeRimeLocked(
+    /// Tears down the active Rime instance without holding the hot-path `lock` across
+    /// `join_maintenance_thread()` / `finalize()`, so main-thread IMK calls never block.
+    /// Must be called while holding `lifecycleLock`.
+    private func teardownCurrentRimeUnlocked() {
+        let snapshot: (wasStarted: Bool, api: UnsafeMutablePointer<RimeApi>?, sessionId: RimeSessionId) = {
+            lock.lock()
+            defer { lock.unlock() }
+            isMaintaining = true
+            let snap = (isStarted, api, sharedSessionId)
+            sharedSessionId = 0
+            isStarted = false
+            return snap
+        }()
+
+        if snapshot.wasStarted, let api = snapshot.api {
+            if snapshot.sessionId != 0 {
+                _ = api.pointee.destroy_session(snapshot.sessionId)
+            }
+            api.pointee.join_maintenance_thread()
+            api.pointee.finalize()
+        }
+    }
+
+    /// Initializes Rime and optionally waits for maintenance without holding the hot-path `lock`.
+    /// Must be called while holding `lifecycleLock` with `isMaintaining == true`.
+    private func initializeRimeUnlocked(
         preset: DictionaryPreset,
         forceMaintenance: Bool,
         waitForMaintenance: Bool
@@ -152,15 +191,18 @@ final class RimeEngine {
             || !FileManager.default.fileExists(atPath: tablePath)
             || customNewerThanBuild
 
-        self.currentPreset = preset
-        self.sharedDataDir = targetShared
-        self.userDataDir = targetUser
-
-        guard let rimeApi = self.api ?? rime_get_api() else {
+        let existingApi: UnsafeMutablePointer<RimeApi>? = {
+            lock.lock()
+            defer { lock.unlock() }
+            return self.api
+        }()
+        guard let rimeApi = existingApi ?? rime_get_api() else {
             NSLog("InputType: failed to obtain RimeApi")
+            lock.lock()
+            isMaintaining = false
+            lock.unlock()
             return
         }
-        self.api = rimeApi
 
         var traits = RimeTraits()
         traits.data_size = Int32(MemoryLayout<RimeTraits>.size - MemoryLayout<Int32>.size)
@@ -197,17 +239,33 @@ final class RimeEngine {
             }
         }
 
-        sharedSessionId = 0
-        generation &+= 1
-        isStarted = true
+        lock.lock()
+        self.api = rimeApi
+        self._currentPreset = preset
+        self.sharedDataDir = targetShared
+        self.userDataDir = targetUser
+        self.sharedSessionId = 0
+        self._generation &+= 1
+        self.isStarted = true
+        self.isMaintaining = false
+        lock.unlock()
     }
 
     func start(preset: DictionaryPreset = .rimeIce, waitForMaintenance: Bool = false) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !isStarted else { return }
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
+        let shouldStart: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !isStarted else { return false }
+            isMaintaining = true
+            return true
+        }()
+        guard shouldStart else { return }
+
         let effectivePreset = isPresetAvailable(preset) ? preset : .rimeIce
-        initializeRimeLocked(
+        initializeRimeUnlocked(
             preset: effectivePreset,
             forceMaintenance: false,
             waitForMaintenance: waitForMaintenance
@@ -215,49 +273,46 @@ final class RimeEngine {
     }
 
     func shutdown() {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
+        teardownCurrentRimeUnlocked()
         lock.lock()
-        defer { lock.unlock() }
-        guard isStarted, let api else { return }
-        if sharedSessionId != 0 {
-            _ = api.pointee.destroy_session(sharedSessionId)
-            sharedSessionId = 0
-        }
-        api.pointee.finalize()
-        generation &+= 1
-        isStarted = false
+        _generation &+= 1
+        isMaintaining = false
+        lock.unlock()
     }
 
     func deploy(waitForMaintenance: Bool = false) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let api else { return }
-        if sharedSessionId != 0 {
-            _ = api.pointee.destroy_session(sharedSessionId)
-            sharedSessionId = 0
-        }
-        api.pointee.finalize()
-        initializeRimeLocked(
-            preset: currentPreset,
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
+        let targetPreset: DictionaryPreset? = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard api != nil else { return nil }
+            return _currentPreset
+        }()
+        guard let targetPreset else { return }
+
+        teardownCurrentRimeUnlocked()
+        initializeRimeUnlocked(
+            preset: targetPreset,
             forceMaintenance: true,
             waitForMaintenance: waitForMaintenance
         )
     }
 
     func switchPreset(_ preset: DictionaryPreset, waitForMaintenance: Bool = true) {
-        lock.lock()
-        defer { lock.unlock() }
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
         let targetPreset = isPresetAvailable(preset) ? preset : .rimeIce
-        if isStarted, let api {
-            if sharedSessionId != 0 {
-                _ = api.pointee.destroy_session(sharedSessionId)
-                sharedSessionId = 0
-            }
-            api.pointee.finalize()
-            isStarted = false
-        }
+        teardownCurrentRimeUnlocked()
+
         let buildDir = "\(userDataDir(for: targetPreset))/build"
         let hasExistingBuild = FileManager.default.fileExists(atPath: buildDir)
-        initializeRimeLocked(
+        initializeRimeUnlocked(
             preset: targetPreset,
             forceMaintenance: !hasExistingBuild,
             waitForMaintenance: waitForMaintenance
@@ -269,13 +324,13 @@ final class RimeEngine {
     func sharedSession() -> RimeSessionId {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, isStarted else { return 0 }
+        guard !isMaintaining, let api, isStarted else { return 0 }
         if sharedSessionId != 0 {
             return sharedSessionId
         }
         let sid = api.pointee.create_session()
         if sid != 0 {
-            let schemaID = currentPreset.schemaID
+            let schemaID = _currentPreset.schemaID
             schemaID.withCString { cStr in
                 _ = api.pointee.select_schema(sid, cStr)
             }
@@ -287,10 +342,10 @@ final class RimeEngine {
     func createSession() -> RimeSessionId {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, isStarted else { return 0 }
+        guard !isMaintaining, let api, isStarted else { return 0 }
         let sid = api.pointee.create_session()
         if sid != 0 {
-            let schemaID = currentPreset.schemaID
+            let schemaID = _currentPreset.schemaID
             schemaID.withCString { cStr in
                 _ = api.pointee.select_schema(sid, cStr)
             }
@@ -301,35 +356,35 @@ final class RimeEngine {
     func destroySession(_ sessionId: RimeSessionId) {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0 else { return }
+        guard !isMaintaining, isStarted, let api, sessionId != 0 else { return }
         _ = api.pointee.destroy_session(sessionId)
     }
 
     func processKey(sessionId: RimeSessionId, keyCode: Int32, mask: Int32) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0 else { return false }
+        guard !isMaintaining, isStarted, let api, sessionId != 0 else { return false }
         return api.pointee.process_key(sessionId, keyCode, mask) != 0
     }
 
     func commitComposition(sessionId: RimeSessionId) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0 else { return false }
+        guard !isMaintaining, isStarted, let api, sessionId != 0 else { return false }
         return api.pointee.commit_composition(sessionId) != 0
     }
 
     func clearComposition(sessionId: RimeSessionId) {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0 else { return }
+        guard !isMaintaining, isStarted, let api, sessionId != 0 else { return }
         api.pointee.clear_composition(sessionId)
     }
 
     func getRawInput(sessionId: RimeSessionId) -> String? {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0, let getInput = api.pointee.get_input else { return nil }
+        guard !isMaintaining, isStarted, let api, sessionId != 0, let getInput = api.pointee.get_input else { return nil }
         guard let cStr = getInput(sessionId) else { return nil }
         return String(cString: cStr)
     }
@@ -337,14 +392,14 @@ final class RimeEngine {
     func getCaretPos(sessionId: RimeSessionId) -> Int {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0, let getPos = api.pointee.get_caret_pos else { return 0 }
+        guard !isMaintaining, isStarted, let api, sessionId != 0, let getPos = api.pointee.get_caret_pos else { return 0 }
         return Int(getPos(sessionId))
     }
 
     func setCaretPos(sessionId: RimeSessionId, pos: Int) {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0, let setPos = api.pointee.set_caret_pos else { return }
+        guard !isMaintaining, isStarted, let api, sessionId != 0, let setPos = api.pointee.set_caret_pos else { return }
         setPos(sessionId, max(0, pos))
     }
 
@@ -352,14 +407,14 @@ final class RimeEngine {
     func setRawInput(sessionId: RimeSessionId, input: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0, let setInput = api.pointee.set_input else { return false }
+        guard !isMaintaining, isStarted, let api, sessionId != 0, let setInput = api.pointee.set_input else { return false }
         return input.withCString { setInput(sessionId, $0) != 0 }
     }
 
     func getCommitText(sessionId: RimeSessionId) -> String? {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0 else { return nil }
+        guard !isMaintaining, isStarted, let api, sessionId != 0 else { return nil }
 
         var commit = RimeCommit()
         commit.data_size = Int32(MemoryLayout<RimeCommit>.size - MemoryLayout<Int32>.size)
@@ -373,7 +428,7 @@ final class RimeEngine {
     func getContext(sessionId: RimeSessionId) -> RimeContextSnapshot? {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0 else { return nil }
+        guard !isMaintaining, isStarted, let api, sessionId != 0 else { return nil }
 
         var context = RimeContext()
         context.data_size = Int32(MemoryLayout<RimeContext>.size - MemoryLayout<Int32>.size)
@@ -410,25 +465,24 @@ final class RimeEngine {
     /// Starts Rime against an isolated temporary `userDataDir` for CLI benchmarks and self-tests,
     /// without touching the live user's `~/Library/InputType` profiles or `userdb`.
     func startIsolated(preset: DictionaryPreset, sharedDataDir targetShared: String, userDataDir targetUser: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        if isStarted, let api {
-            if sharedSessionId != 0 {
-                _ = api.pointee.destroy_session(sharedSessionId)
-                sharedSessionId = 0
-            }
-            api.pointee.finalize()
-            isStarted = false
-        }
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+
+        teardownCurrentRimeUnlocked()
         try? FileManager.default.createDirectory(atPath: targetUser, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
 
-        self.currentPreset = preset
-        self.sharedDataDir = targetShared
-        self.userDataDir = targetUser
-
-        guard let rimeApi = self.api ?? rime_get_api() else { return }
-        self.api = rimeApi
+        let existingApi: UnsafeMutablePointer<RimeApi>? = {
+            lock.lock()
+            defer { lock.unlock() }
+            return self.api
+        }()
+        guard let rimeApi = existingApi ?? rime_get_api() else {
+            lock.lock()
+            isMaintaining = false
+            lock.unlock()
+            return
+        }
 
         var traits = RimeTraits()
         traits.data_size = Int32(MemoryLayout<RimeTraits>.size - MemoryLayout<Int32>.size)
@@ -464,15 +518,22 @@ final class RimeEngine {
                 }
             }
         }
-        sharedSessionId = 0
-        generation &+= 1
-        isStarted = true
+        lock.lock()
+        self.api = rimeApi
+        self._currentPreset = preset
+        self.sharedDataDir = targetShared
+        self.userDataDir = targetUser
+        self.sharedSessionId = 0
+        self._generation &+= 1
+        self.isStarted = true
+        self.isMaintaining = false
+        lock.unlock()
     }
 
     func selectCandidate(sessionId: RimeSessionId, index: Int) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0, index >= 0 else { return false }
+        guard !isMaintaining, isStarted, let api, sessionId != 0, index >= 0 else { return false }
         return api.pointee.select_candidate(sessionId, index) != 0
     }
 
@@ -480,14 +541,14 @@ final class RimeEngine {
     func deleteCandidate(sessionId: RimeSessionId, index: Int) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0, index >= 0, let delFn = api.pointee.delete_candidate else { return false }
+        guard !isMaintaining, isStarted, let api, sessionId != 0, index >= 0, let delFn = api.pointee.delete_candidate else { return false }
         return delFn(sessionId, index) != 0
     }
 
     func getAllCandidates(sessionId: RimeSessionId, limit: Int = 100) -> [RimeCandidateItem] {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0, limit > 0 else { return [] }
+        guard !isMaintaining, isStarted, let api, sessionId != 0, limit > 0 else { return [] }
 
         var iterator = RimeCandidateListIterator()
         guard api.pointee.candidate_list_begin(sessionId, &iterator) != 0 else { return [] }
@@ -508,14 +569,14 @@ final class RimeEngine {
     func getOption(sessionId: RimeSessionId, name: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0 else { return false }
+        guard !isMaintaining, isStarted, let api, sessionId != 0 else { return false }
         return name.withCString { api.pointee.get_option(sessionId, $0) != 0 }
     }
 
     func setOption(sessionId: RimeSessionId, name: String, enabled: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0 else { return }
+        guard !isMaintaining, isStarted, let api, sessionId != 0 else { return }
         name.withCString { api.pointee.set_option(sessionId, $0, enabled ? 1 : 0) }
     }
 
@@ -523,7 +584,7 @@ final class RimeEngine {
     func toggleOption(sessionId: RimeSessionId, name: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0 else { return false }
+        guard !isMaintaining, isStarted, let api, sessionId != 0 else { return false }
         let current = name.withCString { api.pointee.get_option(sessionId, $0) != 0 }
         let next = !current
         name.withCString { api.pointee.set_option(sessionId, $0, next ? 1 : 0) }
@@ -550,7 +611,7 @@ final class RimeEngine {
     ) -> [(repairedInput: String, text: String)] {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0,
+        guard !isMaintaining, isStarted, let api, sessionId != 0,
               let setInput = api.pointee.set_input,
               !repairedInputs.isEmpty else {
             return []
@@ -606,7 +667,7 @@ final class RimeEngine {
     ) -> [String] {
         lock.lock()
         defer { lock.unlock() }
-        guard let api, sessionId != 0,
+        guard !isMaintaining, isStarted, let api, sessionId != 0,
               let setInput = api.pointee.set_input,
               !prefixIndices.isEmpty else {
             return []
